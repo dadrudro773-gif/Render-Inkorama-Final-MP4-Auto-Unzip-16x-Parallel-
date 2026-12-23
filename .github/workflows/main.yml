@@ -1,0 +1,106 @@
+name: Render Inkorama Final MP4 (Auto-Unzip 16x Parallel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      resolution:
+        description: "Output resolution (1920x1080 or 1280x720)"
+        required: false
+        default: "1920x1080"
+        type: choice
+        options:
+          - "1920x1080"
+          - "1280x720"
+
+jobs:
+  render_chunks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg and unzip
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg unzip
+
+      - name: Auto-unzip studio package
+        run: |
+          ZIP_FILE=$(ls -1 *.zip 2>/dev/null | head -n 1)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Auto-unzipping $ZIP_FILE ..."
+            unzip -o -q "$ZIP_FILE" -d .
+          fi
+          ls -la inkorama-animation project_rewind
+
+      - name: Setup Inkorama runtime (Three.js, Poppins, Playwright, Soundfile)
+        run: |
+          bash inkorama-animation/scripts/setup.sh
+
+      - name: Render chunk ${{ matrix.chunk }} of 16
+        run: |
+          CHUNK=${{ matrix.chunk }}
+          START=$(python3 -c "import json; d=json.load(open('project_rewind/vo.json'))['dur']; tf=round(d*25); print(f'{(tf*$CHUNK//16)/25:.4f}')")
+          END=$(python3 -c "import json; d=json.load(open('project_rewind/vo.json'))['dur']; tf=round(d*25); print(f'{(tf*($CHUNK+1)//16)/25:.4f}')")
+          echo "Rendering chunk $CHUNK: ${START}s -> ${END}s (${{ inputs.resolution }})"
+          python3 inkorama-animation/scripts/render.py project_rewind video \
+            --size ${{ inputs.resolution }} \
+            --from "$START" \
+            --to "$END" \
+            --budget 2400
+          mkdir -p chunks_out
+          mv project_rewind/out/picture.mp4 "chunks_out/chunk_$(printf '%02d' $CHUNK).mp4"
+
+      - name: Upload rendered chunk
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: chunks_out/chunk_*.mp4
+          retention-days: 1
+
+  assemble_final:
+    needs: render_chunks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg, unzip, and auto-extract studio
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg unzip
+          ZIP_FILE=$(ls -1 *.zip 2>/dev/null | head -n 1)
+          if [ -n "$ZIP_FILE" ]; then
+            unzip -o -q "$ZIP_FILE" -d .
+          fi
+          bash inkorama-animation/scripts/setup.sh
+
+      - name: Download all 16 rendered chunks
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded_chunks
+          pattern: chunk-*
+          merge-multiple: true
+
+      - name: Join chunks and mix Spanish voiceover + SFX into final.mp4
+        run: |
+          mkdir -p project_rewind/out
+          ls -1 downloaded_chunks/chunk_*.mp4 | sort | awk '{print "file '\''" $0 "'\''"}' > concat_list.txt
+          ffmpeg -y -v error -f concat -safe 0 -i concat_list.txt -c copy project_rewind/out/picture.mp4
+          ffmpeg -y -v error -i project_rewind/vo.mp3 -ac 1 -ar 24000 project_rewind/vo.wav
+          python3 inkorama-animation/scripts/sound.py project_rewind
+          ls -lh project_rewind/out/final.mp4
+
+      - name: Upload Final 1080p MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-inkorama-mp4
+          path: project_rewind/out/final.mp4
+          retention-days: 7
+          
